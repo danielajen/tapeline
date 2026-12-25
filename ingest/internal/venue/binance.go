@@ -1,6 +1,7 @@
 package venue
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -172,13 +173,123 @@ type binanceTrade struct {
 }
 
 type binanceDepth struct {
-	EventType     string     `json:"e"`
-	EventTimeMS   int64      `json:"E"`
-	Symbol        string     `json:"s"`
-	FirstUpdateID int64      `json:"U"`
-	FinalUpdateID int64      `json:"u"`
-	Bids          [][]string `json:"b"`
-	Asks          [][]string `json:"a"`
+	EventType     string        `json:"e"`
+	EventTimeMS   int64         `json:"E"`
+	Symbol        string        `json:"s"`
+	FirstUpdateID int64         `json:"U"`
+	FinalUpdateID int64         `json:"u"`
+	Bids          binanceLevels `json:"b"`
+	Asks          binanceLevels `json:"a"`
+}
+
+// binanceLevels decodes [["price","size"],...] straight into model.Level.
+// Going through [][]string cost one slice and two strings per level, which
+// was most of the decoder's allocations.
+type binanceLevels []model.Level
+
+// UnmarshalJSON implements json.Unmarshaler. encoding/json has already
+// validated the syntax of data, so the scanner only recognizes the shape
+// Binance sends and hands anything else to the reflective decoder.
+func (l *binanceLevels) UnmarshalJSON(data []byte) error {
+	if out, ok := scanLevels(data); ok {
+		*l = out
+		return nil
+	}
+
+	var rows [][]string
+	if err := json.Unmarshal(data, &rows); err != nil {
+		return err
+	}
+	out := make(binanceLevels, 0, len(rows))
+	for _, row := range rows {
+		if len(row) < 2 {
+			return fmt.Errorf("malformed level %v", row)
+		}
+		out = append(out, model.Level{Price: mustFloat(row[0]), Size: mustFloat(row[1])})
+	}
+	*l = out
+	return nil
+}
+
+// scanLevels parses compact, escape-free pairs. ok is false for any other
+// shape, including whitespace between tokens.
+func scanLevels(data []byte) (levels binanceLevels, ok bool) {
+	if len(data) < 2 || data[0] != '[' {
+		return nil, false
+	}
+	levels = make(binanceLevels, 0, bytes.Count(data, []byte{'['})-1)
+	rest := data[1:]
+	if len(rest) == 1 && rest[0] == ']' {
+		return levels, true
+	}
+	for {
+		var price, size []byte
+		if price, rest, ok = cutToken(rest, `["`, `","`); !ok {
+			return nil, false
+		}
+		if size, rest, ok = cutToken(rest, ``, `"]`); !ok {
+			return nil, false
+		}
+		levels = append(levels, model.Level{Price: mustFloat(string(price)), Size: mustFloat(string(size))})
+		if len(rest) == 1 && rest[0] == ']' {
+			return levels, true
+		}
+		if len(rest) == 0 || rest[0] != ',' {
+			return nil, false
+		}
+		rest = rest[1:]
+	}
+}
+
+// cutToken strips open, returns the bytes up to the next quote, and strips
+// end, which must begin at that quote. Escaped content is rejected.
+func cutToken(b []byte, open, end string) (token, rest []byte, ok bool) {
+	if len(b) < len(open) || string(b[:len(open)]) != open {
+		return nil, nil, false
+	}
+	b = b[len(open):]
+	i := bytes.IndexByte(b, '"')
+	if i < 0 || len(b) < i+len(end) || string(b[i:i+len(end)]) != end ||
+		bytes.IndexByte(b[:i], '\\') >= 0 {
+		return nil, nil, false
+	}
+	return b[:i], b[i+len(end):], true
+}
+
+// peekEventType reads "e" without decoding the object. Binance sends it
+// first, so the common case is a prefix match; anything else falls back to a
+// map probe.
+//
+// The fallback is a map rather than a one-field struct on purpose.
+// encoding/json falls back to case-insensitive field matching, and Binance
+// sends both "e" (event type, a string) and "E" (event time, a number) in
+// the same object — so a struct with only a `json:"e"` tag binds to whichever
+// arrives last and fails with a type error. Map keys are matched exactly.
+func peekEventType(data []byte) (string, error) {
+	const prefix = `{"e":"`
+	if len(data) > len(prefix) && string(data[:len(prefix)]) == prefix {
+		value := data[len(prefix):]
+		if i := bytes.IndexByte(value, '"'); i >= 0 {
+			switch string(value[:i]) {
+			case "trade":
+				return "trade", nil
+			case "depthUpdate":
+				return "depthUpdate", nil
+			}
+		}
+	}
+
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal(data, &probe); err != nil {
+		return "", fmt.Errorf("binance data probe: %w", err)
+	}
+	var eventType string
+	if rawType, ok := probe["e"]; ok {
+		if err := json.Unmarshal(rawType, &eventType); err != nil {
+			return "", fmt.Errorf("binance event type: %w", err)
+		}
+	}
+	return eventType, nil
 }
 
 // Decode implements Decoder.
@@ -197,22 +308,9 @@ func (b *Binance) Decode(raw []byte, now time.Time) ([]model.Event, error) {
 
 	// Both payload shapes carry "e"; peek at it rather than switching on the
 	// stream name, which is absent when a raw (non-combined) stream is used.
-	//
-	// The peek goes through a map rather than a one-field struct on purpose.
-	// encoding/json falls back to case-insensitive field matching, and
-	// Binance sends both "e" (event type, a string) and "E" (event time, a
-	// number) in the same object — so a struct with only a `json:"e"` tag
-	// binds to whichever arrives last and fails with a type error. Map keys
-	// are matched exactly.
-	var probe map[string]json.RawMessage
-	if err := json.Unmarshal(env.Data, &probe); err != nil {
-		return nil, fmt.Errorf("binance data probe: %w", err)
-	}
-	var eventType string
-	if rawType, ok := probe["e"]; ok {
-		if err := json.Unmarshal(rawType, &eventType); err != nil {
-			return nil, fmt.Errorf("binance event type: %w", err)
-		}
+	eventType, err := peekEventType(env.Data)
+	if err != nil {
+		return nil, err
 	}
 
 	switch eventType {
@@ -283,25 +381,12 @@ func (b *Binance) decodeDepth(data []byte, now time.Time) ([]model.Event, error)
 		Venue:        VenueBinance,
 		Symbol:       sym,
 		IsSnapshot:   false, // diff-depth stream is always incremental
-		Bids:         make([]model.Level, 0, len(d.Bids)),
-		Asks:         make([]model.Level, 0, len(d.Asks)),
+		Bids:         nonNilLevels(d.Bids),
+		Asks:         nonNilLevels(d.Asks),
 		EventTimeUS:  d.EventTimeMS * 1000,
 		IngestTimeUS: now.UnixMicro(),
 		Sequence:     b.denseSequence(sym, d.FirstUpdateID, d.FinalUpdateID),
 	}
-	for _, lvl := range d.Bids {
-		if len(lvl) < 2 {
-			return nil, fmt.Errorf("binance depth: malformed bid level %v", lvl)
-		}
-		delta.Bids = append(delta.Bids, model.Level{Price: mustFloat(lvl[0]), Size: mustFloat(lvl[1])})
-	}
-	for _, lvl := range d.Asks {
-		if len(lvl) < 2 {
-			return nil, fmt.Errorf("binance depth: malformed ask level %v", lvl)
-		}
-		delta.Asks = append(delta.Asks, model.Level{Price: mustFloat(lvl[0]), Size: mustFloat(lvl[1])})
-	}
-
 	return []model.Event{{
 		Kind:     model.KindBookDelta,
 		Venue:    VenueBinance,
@@ -356,6 +441,14 @@ func (b *Binance) ResetBooks() {
 	b.mu.Lock()
 	b.bookSeq = make(map[string]*binanceBookCursor)
 	b.mu.Unlock()
+}
+
+// nonNilLevels keeps an absent side encoding as an empty array, not null.
+func nonNilLevels(l binanceLevels) []model.Level {
+	if l == nil {
+		return []model.Level{}
+	}
+	return l
 }
 
 func max64(a, b int64) int64 {
